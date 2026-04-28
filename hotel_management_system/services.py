@@ -186,8 +186,12 @@ class CheckInService:
         self.db = db
         self.reservation_service = ReservationService()
         self.room_service = RoomService()
+        self.pre_auth_service = PreAuthorizationService()
+        self.membership_service = MembershipService()
     
-    def check_in(self, reservation_id: str, check_in_notes: str = "") -> CheckIn:
+    def check_in(self, reservation_id: str, check_in_notes: str = "",
+                  payment_method: str = None, card_last_four: str = "",
+                  auto_create_pre_auth: bool = True) -> Tuple[CheckIn, Optional[PreAuthorization]]:
         reservation = self.reservation_service.get_reservation_by_id(reservation_id)
         if not reservation:
             raise ValueError("Reservation not found")
@@ -219,7 +223,24 @@ class CheckInService:
         self.reservation_service.update_reservation_status(reservation_id, ReservationStatus.CHECKED_IN.value)
         self.room_service.update_room_status(room.room_id, RoomStatus.OCCUPIED.value)
         
-        return check_in
+        pre_auth = None
+        if auto_create_pre_auth:
+            existing_pre_auth = self.pre_auth_service.get_pre_auth_by_reservation(reservation_id)
+            if not existing_pre_auth:
+                if payment_method is None:
+                    payment_method = PaymentMethod.CREDIT_CARD.value
+                
+                expected_amount = reservation.total_amount
+                
+                pre_auth = self.pre_auth_service.create_pre_auth(
+                    guest_id=reservation.guest_id,
+                    reservation_id=reservation_id,
+                    expected_amount=expected_amount,
+                    payment_method=payment_method,
+                    card_last_four=card_last_four
+                )
+        
+        return check_in, pre_auth
     
     def get_check_in_by_id(self, check_in_id: str) -> Optional[CheckIn]:
         return self.db.get('check_ins', check_in_id)
@@ -247,6 +268,8 @@ class CheckOutService:
         self.room_service = RoomService()
         self.billing_service = None
         self.guest_history_service = None
+        self.membership_service = MembershipService()
+        self.pre_auth_service = PreAuthorizationService()
     
     def set_billing_service(self, service):
         self.billing_service = service
@@ -254,8 +277,35 @@ class CheckOutService:
     def set_guest_history_service(self, service):
         self.guest_history_service = service
     
+    def _release_pre_auth(self, reservation_id: str):
+        pre_auth = self.pre_auth_service.get_pre_auth_by_reservation(reservation_id)
+        if pre_auth and pre_auth.status == "ACTIVE":
+            self.pre_auth_service.release_pre_auth(pre_auth.auth_id)
+            return True
+        return False
+    
+    def _update_membership_level(self, guest_id: str) -> Dict[str, Any]:
+        result = {
+            "updated": False,
+            "old_level": None,
+            "new_level": None
+        }
+        
+        guest = GuestService().get_guest_by_id(guest_id)
+        if not guest:
+            return result
+        
+        result["old_level"] = guest.membership_level
+        
+        if self.membership_service.update_guest_membership(guest_id):
+            updated_guest = GuestService().get_guest_by_id(guest_id)
+            result["updated"] = True
+            result["new_level"] = updated_guest.membership_level if updated_guest else None
+        
+        return result
+    
     def check_out(self, check_in_id: str, payment_method: str, 
-                  check_out_notes: str = "") -> CheckOut:
+                  check_out_notes: str = "") -> Tuple[CheckOut, Dict[str, Any]]:
         check_in = self.check_in_service.get_check_in_by_id(check_in_id)
         if not check_in:
             raise ValueError("Check-in record not found")
@@ -287,6 +337,10 @@ class CheckOutService:
         self.reservation_service.update_reservation_status(check_in.reservation_id, ReservationStatus.CHECKED_OUT.value)
         self.room_service.update_room_status(check_in.room_id, RoomStatus.DIRTY.value)
         
+        pre_auth_released = self._release_pre_auth(check_in.reservation_id)
+        
+        membership_update = self._update_membership_level(check_in.guest_id)
+        
         if self.guest_history_service:
             guest = GuestService().get_guest_by_id(check_in.guest_id)
             room = self.room_service.get_room_by_id(check_in.room_id)
@@ -299,7 +353,12 @@ class CheckOutService:
                 total_amount=total_charges
             )
         
-        return check_out
+        result_info = {
+            "pre_auth_released": pre_auth_released,
+            "membership_update": membership_update
+        }
+        
+        return check_out, result_info
 
 
 class ServiceRequestService:
@@ -566,19 +625,43 @@ class BillingService:
     def __init__(self):
         self.db = db
         self.pre_auth_service = PreAuthorizationService()
+        self.check_in_service = CheckInService()
+        self.reservation_service = ReservationService()
+    
+    def _get_reservation_from_check_in(self, check_in_id: str) -> Optional[str]:
+        check_in = self.check_in_service.get_check_in_by_id(check_in_id)
+        if check_in:
+            return check_in.reservation_id
+        return None
     
     def add_charge(self, guest_id: str, item_type: str, description: str,
                    amount: float, quantity: int = 1,
                    reservation_id: str = None, check_in_id: str = None,
-                   use_pre_auth: bool = True) -> BillingRecord:
+                   force_pre_auth_check: bool = True,
+                   allow_without_pre_auth: bool = False) -> BillingRecord:
         total_amount = amount * quantity
         
-        if use_pre_auth and reservation_id:
+        if check_in_id and not reservation_id:
+            reservation_id = self._get_reservation_from_check_in(check_in_id)
+        
+        pre_auth = None
+        if reservation_id:
             pre_auth = self.pre_auth_service.get_pre_auth_by_reservation(reservation_id)
+        
+        if force_pre_auth_check:
+            if not pre_auth and not allow_without_pre_auth:
+                raise ValueError(f"无法添加消费：客人 {guest_id} 没有有效的预授权记录。"
+                                f"\n请先创建预授权或设置 allow_without_pre_auth=True。")
+            
             if pre_auth:
                 can_charge, message = self.pre_auth_service.can_charge(pre_auth.auth_id, total_amount)
                 if not can_charge:
-                    raise ValueError(f"Cannot charge: {message}")
+                    remaining = pre_auth.remaining_amount
+                    raise ValueError(f"预授权额度不足，禁止挂账！"
+                                    f"\n当前剩余额度: ¥{remaining:.2f}"
+                                    f"\n本次消费金额: ¥{total_amount:.2f}"
+                                    f"\n差额: ¥{(total_amount - remaining):.2f}"
+                                    f"\n请联系客人补充授权或选择其他支付方式。")
                 
                 self.pre_auth_service.charge_amount(pre_auth.auth_id, total_amount, description)
         
@@ -595,6 +678,29 @@ class BillingService:
         
         self.db.save('billing_records', record)
         return record
+    
+    def check_guest_authorization_status(self, guest_id: str, reservation_id: str = None) -> Dict[str, Any]:
+        pre_auth = None
+        if reservation_id:
+            pre_auth = self.pre_auth_service.get_pre_auth_by_reservation(reservation_id)
+        
+        if not pre_auth:
+            return {
+                "has_pre_auth": False,
+                "authorized_amount": 0.0,
+                "used_amount": 0.0,
+                "remaining_amount": 0.0,
+                "status": "NO_PRE_AUTH"
+            }
+        
+        return {
+            "has_pre_auth": True,
+            "authorized_amount": pre_auth.authorized_amount,
+            "used_amount": pre_auth.used_amount,
+            "remaining_amount": pre_auth.remaining_amount,
+            "status": pre_auth.status,
+            "member_multiplier": pre_auth.frozen_amount / pre_auth.authorized_amount if pre_auth.authorized_amount > 0 else 1.5
+        }
     
     def get_bill_by_guest(self, guest_id: str, check_in_id: str = None) -> List[BillingRecord]:
         records = self.db.find('billing_records', guest_id=guest_id)
@@ -652,8 +758,17 @@ class RecognitionService:
     
     def submit_recognition(self, guest_name: str, guest_phone: str,
                            submitted_by: str, content: str,
-                           related_staff: List[str] = None) -> Recognition:
+                           related_staff: List[str] = None,
+                           allow_duplicate: bool = False,
+                           force_submit_reason: str = "") -> Recognition:
         is_duplicate, duplicate_notes = self.check_duplicate(guest_name, guest_phone, content)
+        
+        if is_duplicate and not allow_duplicate:
+            error_msg = f"检测到重复的表扬信提交！\n"
+            error_msg += f"客人: {guest_name}\n"
+            error_msg += f"重复原因:\n" + "\n".join(duplicate_notes)
+            error_msg += "\n\n如需强制提交，请使用 allow_duplicate=True 并提供理由。"
+            raise ValueError(error_msg)
         
         recognition = Recognition(
             guest_name=guest_name,
@@ -662,7 +777,7 @@ class RecognitionService:
             content=content,
             related_staff=related_staff or [],
             status=RecognitionStatus.PENDING_REVIEW.value if not is_duplicate else RecognitionStatus.DUPLICATE.value,
-            duplicate_check_result="\n".join(duplicate_notes) if duplicate_notes else None
+            duplicate_check_result="\n".join(duplicate_notes) if duplicate_notes else (force_submit_reason if force_submit_reason else None)
         )
         
         self.db.save('recognitions', recognition)
@@ -956,3 +1071,551 @@ class NotificationService:
     
     def get_all_todos(self) -> List[TodoItem]:
         return self.db.get_all('todo_items')
+
+
+class PermissionService:
+    def __init__(self):
+        self.db = db
+    
+    def create_permission(self, name: str, code: str, description: str = "", 
+                          module: str = "") -> Permission:
+        existing = self.db.find('permissions', code=code)
+        if existing:
+            return existing[0]
+        
+        permission = Permission(
+            name=name,
+            code=code,
+            description=description,
+            module=module
+        )
+        self.db.save('permissions', permission)
+        return permission
+    
+    def get_permission_by_id(self, permission_id: str) -> Optional[Permission]:
+        return self.db.get('permissions', permission_id)
+    
+    def get_permission_by_code(self, code: str) -> Optional[Permission]:
+        permissions = self.db.find('permissions', code=code)
+        return permissions[0] if permissions else None
+    
+    def get_all_permissions(self) -> List[Permission]:
+        return self.db.get_all('permissions')
+    
+    def get_permissions_by_module(self, module: str) -> List[Permission]:
+        return self.db.find('permissions', module=module)
+
+
+class RoleService:
+    def __init__(self):
+        self.db = db
+    
+    def create_role(self, name: str, code: str, description: str = "",
+                    level: int = 0, is_system: bool = False) -> Role:
+        existing = self.db.find('roles', code=code)
+        if existing:
+            return existing[0]
+        
+        role = Role(
+            name=name,
+            code=code,
+            description=description,
+            level=level,
+            is_system=is_system
+        )
+        self.db.save('roles', role)
+        return role
+    
+    def get_role_by_id(self, role_id: str) -> Optional[Role]:
+        return self.db.get('roles', role_id)
+    
+    def get_role_by_code(self, code: str) -> Optional[Role]:
+        roles = self.db.find('roles', code=code)
+        return roles[0] if roles else None
+    
+    def get_all_roles(self) -> List[Role]:
+        return sorted(self.db.get_all('roles'), key=lambda x: x.level)
+    
+    def add_permission_to_role(self, role_id: str, permission_id: str) -> bool:
+        existing = self.db.find('role_permissions', role_id=role_id, permission_id=permission_id)
+        if existing:
+            return True
+        
+        role_perm = RolePermission(
+            role_id=role_id,
+            permission_id=permission_id
+        )
+        self.db.save('role_permissions', role_perm)
+        return True
+    
+    def remove_permission_from_role(self, role_id: str, permission_id: str) -> bool:
+        rp_list = self.db.find('role_permissions', role_id=role_id, permission_id=permission_id)
+        for rp in rp_list:
+            self.db.delete('role_permissions', rp.id)
+        return len(rp_list) > 0
+    
+    def get_role_permissions(self, role_id: str) -> List[Permission]:
+        rp_list = self.db.find('role_permissions', role_id=role_id)
+        permission_ids = [rp.permission_id for rp in rp_list]
+        permissions = []
+        for pid in permission_ids:
+            perm = self.db.get('permissions', pid)
+            if perm:
+                permissions.append(perm)
+        return permissions
+
+
+class UserService:
+    def __init__(self):
+        self.db = db
+        self.role_service = RoleService()
+    
+    def _hash_password(self, password: str) -> str:
+        return hashlib.sha256(password.encode()).hexdigest()
+    
+    def create_user(self, username: str, password: str, name: str,
+                    email: str = "", phone: str = "", department: str = "",
+                    position: str = "") -> User:
+        existing = self.db.find('users', username=username)
+        if existing:
+            raise ValueError(f"用户名 {username} 已存在")
+        
+        user = User(
+            username=username,
+            password_hash=self._hash_password(password),
+            name=name,
+            email=email,
+            phone=phone,
+            department=department,
+            position=position,
+            status=UserStatus.ACTIVE.value
+        )
+        self.db.save('users', user)
+        return user
+    
+    def get_user_by_id(self, user_id: str) -> Optional[User]:
+        return self.db.get('users', user_id)
+    
+    def get_user_by_username(self, username: str) -> Optional[User]:
+        users = self.db.find('users', username=username)
+        return users[0] if users else None
+    
+    def authenticate(self, username: str, password: str) -> Optional[User]:
+        user = self.get_user_by_username(username)
+        if not user:
+            return None
+        
+        if user.status != UserStatus.ACTIVE.value:
+            return None
+        
+        password_hash = self._hash_password(password)
+        if user.password_hash == password_hash:
+            self.db.update('users', user.user_id, {'last_login_at': datetime.now()})
+            return user
+        return None
+    
+    def change_password(self, user_id: str, old_password: str, new_password: str) -> bool:
+        user = self.get_user_by_id(user_id)
+        if not user:
+            return False
+        
+        old_hash = self._hash_password(old_password)
+        if user.password_hash != old_hash:
+            return False
+        
+        new_hash = self._hash_password(new_password)
+        return self.db.update('users', user_id, {
+            'password_hash': new_hash,
+            'updated_at': datetime.now()
+        })
+    
+    def update_user_status(self, user_id: str, status: str) -> bool:
+        return self.db.update('users', user_id, {'status': status})
+    
+    def add_role_to_user(self, user_id: str, role_id: str) -> bool:
+        existing = self.db.find('user_roles', user_id=user_id, role_id=role_id)
+        if existing:
+            return True
+        
+        user_role = UserRole(
+            user_id=user_id,
+            role_id=role_id
+        )
+        self.db.save('user_roles', user_role)
+        return True
+    
+    def remove_role_from_user(self, user_id: str, role_id: str) -> bool:
+        ur_list = self.db.find('user_roles', user_id=user_id, role_id=role_id)
+        for ur in ur_list:
+            self.db.delete('user_roles', ur.id)
+        return len(ur_list) > 0
+    
+    def get_user_roles(self, user_id: str) -> List[Role]:
+        ur_list = self.db.find('user_roles', user_id=user_id)
+        role_ids = [ur.role_id for ur in ur_list]
+        roles = []
+        for rid in role_ids:
+            role = self.db.get('roles', rid)
+            if role:
+                roles.append(role)
+        return sorted(roles, key=lambda x: x.level)
+    
+    def get_user_permissions(self, user_id: str) -> List[Permission]:
+        roles = self.get_user_roles(user_id)
+        permissions = set()
+        
+        for role in roles:
+            role_perms = self.role_service.get_role_permissions(role.role_id)
+            for perm in role_perms:
+                permissions.add(perm.code)
+        
+        permission_list = []
+        for code in permissions:
+            perm = self.role_service.permission_service.get_permission_by_code(code) if hasattr(self.role_service, 'permission_service') else None
+            if not perm:
+                perm_service = PermissionService()
+                perm = perm_service.get_permission_by_code(code)
+            if perm:
+                permission_list.append(perm)
+        
+        return permission_list
+    
+    def has_permission(self, user_id: str, permission_code: str) -> bool:
+        permissions = self.get_user_permissions(user_id)
+        return any(p.code == permission_code for p in permissions)
+    
+    def get_all_users(self) -> List[User]:
+        return self.db.get_all('users')
+
+
+class AuditLogService:
+    def __init__(self):
+        self.db = db
+    
+    def log_action(self, user_id: str, user_name: str, action: str, module: str,
+                  target_type: str = "", target_id: str = "", details: str = "",
+                  ip_address: str = "") -> AuditLog:
+        log = AuditLog(
+            user_id=user_id,
+            user_name=user_name,
+            action=action,
+            module=module,
+            target_type=target_type,
+            target_id=target_id,
+            details=details,
+            ip_address=ip_address
+        )
+        self.db.save('audit_logs', log)
+        return log
+    
+    def get_logs_by_user(self, user_id: str, limit: int = 100) -> List[AuditLog]:
+        logs = self.db.find('audit_logs', user_id=user_id)
+        return sorted(logs, key=lambda x: x.created_at, reverse=True)[:limit]
+    
+    def get_logs_by_module(self, module: str, limit: int = 100) -> List[AuditLog]:
+        logs = self.db.find('audit_logs', module=module)
+        return sorted(logs, key=lambda x: x.created_at, reverse=True)[:limit]
+    
+    def get_all_logs(self, limit: int = 500) -> List[AuditLog]:
+        logs = self.db.get_all('audit_logs')
+        return sorted(logs, key=lambda x: x.created_at, reverse=True)[:limit]
+
+
+class AuthorizationService:
+    def __init__(self):
+        self.db = db
+        self.user_service = UserService()
+        self.audit_service = AuditLogService()
+    
+    def require_permission(self, user_id: str, permission_code: str, 
+                           action_desc: str = "", ip_address: str = "") -> bool:
+        user = self.user_service.get_user_by_id(user_id)
+        if not user:
+            return False
+        
+        if user.status != UserStatus.ACTIVE.value:
+            return False
+        
+        has_perm = self.user_service.has_permission(user_id, permission_code)
+        
+        if action_desc:
+            self.audit_service.log_action(
+                user_id=user_id,
+                user_name=user.name,
+                action="权限检查" + ("成功" if has_perm else "失败"),
+                module="权限管理",
+                details=f"检查权限: {permission_code}, 操作: {action_desc}",
+                ip_address=ip_address
+            )
+        
+        return has_perm
+    
+    def get_current_user_permissions(self, user_id: str) -> Dict[str, Any]:
+        user = self.user_service.get_user_by_id(user_id)
+        if not user:
+            return {"error": "用户不存在"}
+        
+        roles = self.user_service.get_user_roles(user_id)
+        permissions = self.user_service.get_user_permissions(user_id)
+        
+        return {
+            "user_id": user.user_id,
+            "username": user.username,
+            "name": user.name,
+            "roles": [{"id": r.role_id, "name": r.name, "code": r.code} for r in roles],
+            "permissions": [{"id": p.permission_id, "name": p.name, "code": p.code} for p in permissions],
+            "permission_codes": [p.code for p in permissions]
+        }
+    
+    def initialize_default_roles(self):
+        role_service = RoleService()
+        perm_service = PermissionService()
+        
+        default_roles = [
+            ("超级管理员", "SUPER_ADMIN", "系统最高权限", 100, True),
+            ("总经理", "GENERAL_MANAGER", "酒店总经理", 90, False),
+            ("大堂经理", "LOBBY_MANAGER", "大堂经理", 80, False),
+            ("前台主管", "RECEPTION_SUPERVISOR", "前台主管", 70, False),
+            ("前台员工", "RECEPTION_STAFF", "前台员工", 60, False),
+            ("客房主管", "HOUSEKEEPING_SUPERVISOR", "客房主管", 70, False),
+            ("客房服务员", "HOUSEKEEPING_STAFF", "客房服务员", 50, False),
+            ("财务人员", "ACCOUNTANT", "财务人员", 65, False),
+        ]
+        
+        for role_data in default_roles:
+            role_service.create_role(*role_data)
+        
+        default_permissions = [
+            ("查看客人", "GUEST_VIEW", "查看客人信息", "客人管理"),
+            ("编辑客人", "GUEST_EDIT", "编辑客人信息", "客人管理"),
+            ("删除客人", "GUEST_DELETE", "删除客人信息", "客人管理"),
+            
+            ("查看预订", "RESERVATION_VIEW", "查看预订信息", "预订管理"),
+            ("创建预订", "RESERVATION_CREATE", "创建预订", "预订管理"),
+            ("编辑预订", "RESERVATION_EDIT", "编辑预订", "预订管理"),
+            ("取消预订", "RESERVATION_CANCEL", "取消预订", "预订管理"),
+            
+            ("办理入住", "CHECK_IN", "办理入住", "入住管理"),
+            ("办理离店", "CHECK_OUT", "办理离店", "离店管理"),
+            
+            ("查看账单", "BILL_VIEW", "查看账单", "财务管理"),
+            ("添加消费", "BILL_ADD_CHARGE", "添加消费", "财务管理"),
+            ("修改账单", "BILL_EDIT", "修改账单", "财务管理"),
+            
+            ("查看预授权", "PRE_AUTH_VIEW", "查看预授权", "财务管理"),
+            ("创建预授权", "PRE_AUTH_CREATE", "创建预授权", "财务管理"),
+            ("释放预授权", "PRE_AUTH_RELEASE", "释放预授权", "财务管理"),
+            
+            ("提交表扬信", "RECOGNITION_SUBMIT", "提交表扬信", "宾客表彰"),
+            ("审核表扬信", "RECOGNITION_REVIEW", "审核表扬信", "宾客表彰"),
+            
+            ("查看会议室", "MEETING_VIEW", "查看会议室", "会议室管理"),
+            ("预约会议室", "MEETING_RESERVE", "预约会议室", "会议室管理"),
+            ("编辑会议室预约", "MEETING_EDIT", "编辑会议室预约", "会议室管理"),
+            
+            ("查看会员等级", "MEMBERSHIP_VIEW", "查看会员等级", "会员管理"),
+            ("更新会员等级", "MEMBERSHIP_UPDATE", "更新会员等级", "会员管理"),
+            
+            ("查看通知", "NOTIFICATION_VIEW", "查看通知", "消息通知"),
+            ("发送通知", "NOTIFICATION_SEND", "发送通知", "消息通知"),
+            
+            ("查看待办", "TODO_VIEW", "查看待办", "待办管理"),
+            ("创建待办", "TODO_CREATE", "创建待办", "待办管理"),
+            ("完成待办", "TODO_COMPLETE", "完成待办", "待办管理"),
+            
+            ("查看用户", "USER_VIEW", "查看用户", "系统管理"),
+            ("创建用户", "USER_CREATE", "创建用户", "系统管理"),
+            ("编辑用户", "USER_EDIT", "编辑用户", "系统管理"),
+            ("禁用用户", "USER_DISABLE", "禁用用户", "系统管理"),
+            ("重置密码", "USER_RESET_PASSWORD", "重置用户密码", "系统管理"),
+            
+            ("查看角色", "ROLE_VIEW", "查看角色", "系统管理"),
+            ("编辑角色", "ROLE_EDIT", "编辑角色", "系统管理"),
+            ("分配权限", "PERMISSION_ASSIGN", "分配权限", "系统管理"),
+            
+            ("查看审计日志", "AUDIT_VIEW", "查看审计日志", "系统管理"),
+        ]
+        
+        for perm_data in default_permissions:
+            perm_service.create_permission(*perm_data)
+        
+        super_admin = role_service.get_role_by_code("SUPER_ADMIN")
+        if super_admin:
+            all_perms = perm_service.get_all_permissions()
+            for perm in all_perms:
+                role_service.add_permission_to_role(super_admin.role_id, perm.permission_id)
+
+
+class SchedulerService:
+    def __init__(self):
+        self.db = db
+        self.notification_service = NotificationService()
+        self.check_in_service = CheckInService()
+        self.reservation_service = ReservationService()
+        self.room_service = RoomService()
+        self.guest_service = GuestService()
+    
+    def check_scheduled_notifications(self) -> List[Notification]:
+        now = datetime.now()
+        sent_notifications = []
+        
+        all_notifications = self.db.get_all('notifications')
+        
+        for notification in all_notifications:
+            if notification.is_read or notification.sent_time:
+                continue
+            
+            if notification.scheduled_time and notification.scheduled_time <= now:
+                self._send_notification(notification)
+                sent_notifications.append(notification)
+        
+        return sent_notifications
+    
+    def _send_notification(self, notification: Notification) -> bool:
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 发送通知:")
+        print(f"  - 类型: {notification.notification_type}")
+        print(f"  - 渠道: {notification.channel}")
+        print(f"  - 标题: {notification.title}")
+        print(f"  - 内容: {notification.content}")
+        
+        self.db.update('notifications', notification.notification_id, {
+            'sent_time': datetime.now()
+        })
+        
+        return True
+    
+    def check_check_out_reminders(self, hours_before: int = 2) -> List[Notification]:
+        now = datetime.now()
+        check_in_time_cutoff = now + timedelta(hours=hours_before)
+        
+        active_check_ins = self.check_in_service.get_active_check_ins()
+        sent_reminders = []
+        
+        for check_in in active_check_ins:
+            if check_in.expected_check_out_time:
+                time_diff = check_in.expected_check_out_time - now
+                hours_diff = time_diff.total_seconds() / 3600
+                
+                if 0 < hours_diff <= hours_before:
+                    existing_notifications = self.db.find(
+                        'notifications',
+                        recipient_id=check_in.guest_id,
+                        notification_type=NotificationType.CHECK_OUT_REMINDER.value
+                    )
+                    
+                    recent_sent = [n for n in existing_notifications 
+                                   if n.sent_time and (now - n.sent_time).total_seconds() < 3600]
+                    
+                    if not recent_sent:
+                        guest = self.guest_service.get_guest_by_id(check_in.guest_id)
+                        if guest:
+                            notification = self.notification_service.send_check_out_reminder(
+                                check_in.guest_id,
+                                check_in.expected_check_out_time
+                            )
+                            sent_reminders.append(notification)
+        
+        return sent_reminders
+    
+    def check_pending_todos(self, hours_before: int = 4) -> List[TodoItem]:
+        now = datetime.now()
+        due_time_cutoff = now + timedelta(hours=hours_before)
+        
+        pending_todos = [t for t in self.db.get_all('todo_items') 
+                        if not t.is_completed and t.due_time]
+        
+        urgent_todos = []
+        for todo in pending_todos:
+            if todo.due_time and now <= todo.due_time <= due_time_cutoff:
+                urgent_todos.append(todo)
+                
+                if todo.assigned_to:
+                    existing_notifications = self.db.find(
+                        'notifications',
+                        recipient_id=todo.assigned_to,
+                        notification_type=NotificationType.TODO_REMINDER.value
+                    )
+                    
+                    recent_sent = [n for n in existing_notifications 
+                                   if n.sent_time and (now - n.sent_time).total_seconds() < 7200]
+                    
+                    if not recent_sent:
+                        self.notification_service.create_notification(
+                            recipient_id=todo.assigned_to,
+                            recipient_type="staff",
+                            notification_type=NotificationType.TODO_REMINDER.value,
+                            title="待办提醒",
+                            content=f"您有待办事项即将到期: {todo.title}\n截止时间: {todo.due_time.strftime('%Y-%m-%d %H:%M')}",
+                            channel=NotificationChannel.IN_APP.value,
+                            scheduled_time=now
+                        )
+        
+        return urgent_todos
+    
+    def check_meeting_reminders(self, hours_before: int = 1) -> List[MeetingReservation]:
+        now = datetime.now()
+        start_time_cutoff = now + timedelta(hours=hours_before)
+        
+        all_reservations = self.db.get_all('meeting_reservations')
+        upcoming_reservations = []
+        
+        for res in all_reservations:
+            if res.status == "CONFIRMED" and res.start_time:
+                time_diff = res.start_time - now
+                hours_diff = time_diff.total_seconds() / 3600
+                
+                if 0 < hours_diff <= hours_before:
+                    upcoming_reservations.append(res)
+                    
+                    existing_notifications = self.db.find(
+                        'notifications',
+                        recipient_type="meeting",
+                        notification_type=NotificationType.MEETING_REMINDER.value
+                    )
+                    
+                    recent_sent = [n for n in existing_notifications 
+                                   if n.sent_time and n.title.find(res.reservation_id) >= 0
+                                   and (now - n.sent_time).total_seconds() < 1800]
+                    
+                    if not recent_sent:
+                        self.notification_service.create_notification(
+                            recipient_id=res.reservation_id,
+                            recipient_type="meeting",
+                            notification_type=NotificationType.MEETING_REMINDER.value,
+                            title=f"会议提醒 - {res.purpose}",
+                            content=f"您预约的会议即将开始:\n"
+                                    f"会议: {res.purpose}\n"
+                                    f"时间: {res.start_time.strftime('%Y-%m-%d %H:%M')}\n"
+                                    f"二维码: {res.qr_code}",
+                            channel=NotificationChannel.IN_APP.value,
+                            scheduled_time=now
+                        )
+        
+        return upcoming_reservations
+    
+    def run_scheduled_tasks(self) -> Dict[str, Any]:
+        results = {
+            "timestamp": datetime.now().isoformat(),
+            "notifications_sent": 0,
+            "check_out_reminders": 0,
+            "todo_reminders": 0,
+            "meeting_reminders": 0
+        }
+        
+        try:
+            notifications = self.check_scheduled_notifications()
+            results["notifications_sent"] = len(notifications)
+            
+            check_out_reminders = self.check_check_out_reminders()
+            results["check_out_reminders"] = len(check_out_reminders)
+            
+            todo_reminders = self.check_pending_todos()
+            results["todo_reminders"] = len(todo_reminders)
+            
+            meeting_reminders = self.check_meeting_reminders()
+            results["meeting_reminders"] = len(meeting_reminders)
+            
+        except Exception as e:
+            results["error"] = str(e)
+        
+        return results

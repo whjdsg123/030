@@ -573,3 +573,144 @@ class TodoItem:
             'related_room_id': self.related_room_id,
             'created_at': self.created_at.isoformat()
         }
+
+
+class UserStatus(Enum):
+    ACTIVE = "正常"
+    INACTIVE = "禁用"
+    LOCKED = "锁定"
+
+
+@dataclass
+class Permission:
+    permission_id: str = field(default_factory=generate_id)
+    name: str = ""
+    code: str = ""
+    description: str = ""
+    module: str = ""
+    created_at: datetime = field(default_factory=datetime.now)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'permission_id': self.permission_id,
+            'name': self.name,
+            'code': self.code,
+            'description': self.description,
+            'module': self.module,
+            'created_at': self.created_at.isoformat()
+        }
+
+
+@dataclass
+class Role:
+    role_id: str = field(default_factory=generate_id)
+    name: str = ""
+    code: str = ""
+    description: str = ""
+    level: int = 0
+    is_system: bool = False
+    created_at: datetime = field(default_factory=datetime.now)
+    updated_at: datetime = field(default_factory=datetime.now)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'role_id': self.role_id,
+            'name': self.name,
+            'code': self.code,
+            'description': self.description,
+            'level': self.level,
+            'is_system': self.is_system,
+            'created_at': self.created_at.isoformat(),
+            'updated_at': self.updated_at.isoformat()
+        }
+
+
+@dataclass
+class User:
+    user_id: str = field(default_factory=generate_id)
+    username: str = ""
+    password_hash: str = ""
+    name: str = ""
+    email: str = ""
+    phone: str = ""
+    department: str = ""
+    position: str = ""
+    status: str = ""
+    last_login_at: Optional[datetime] = None
+    created_at: datetime = field(default_factory=datetime.now)
+    updated_at: datetime = field(default_factory=datetime.now)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'user_id': self.user_id,
+            'username': self.username,
+            'name': self.name,
+            'email': self.email,
+            'phone': self.phone,
+            'department': self.department,
+            'position': self.position,
+            'status': self.status,
+            'last_login_at': self.last_login_at.isoformat() if self.last_login_at else None,
+            'created_at': self.created_at.isoformat(),
+            'updated_at': self.updated_at.isoformat()
+        }
+
+
+@dataclass
+class UserRole:
+    id: str = field(default_factory=generate_id)
+    user_id: str = ""
+    role_id: str = ""
+    created_at: datetime = field(default_factory=datetime.now)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'id': self.id,
+            'user_id': self.user_id,
+            'role_id': self.role_id,
+            'created_at': self.created_at.isoformat()
+        }
+
+
+@dataclass
+class RolePermission:
+    id: str = field(default_factory=generate_id)
+    role_id: str = ""
+    permission_id: str = ""
+    created_at: datetime = field(default_factory=datetime.now)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'id': self.id,
+            'role_id': self.role_id,
+            'permission_id': self.permission_id,
+            'created_at': self.created_at.isoformat()
+        }
+
+
+@dataclass
+class AuditLog:
+    log_id: str = field(default_factory=generate_id)
+    user_id: str = ""
+    user_name: str = ""
+    action: str = ""
+    module: str = ""
+    target_type: str = ""
+    target_id: str = ""
+    details: str = ""
+    ip_address: str = ""
+    created_at: datetime = field(default_factory=datetime.now)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'log_id': self.log_id,
+            'user_id': self.user_id,
+            'user_name': self.user_name,
+            'action': self.action,
+            'module': self.module,
+            'target_type': self.target_type,
+            'target_id': self.target_id,
+            'details': self.details,
+            'ip_address': self.ip_address,
+            'created_at': self.created_at.isoformat()
+        }

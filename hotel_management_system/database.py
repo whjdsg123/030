@@ -8,7 +8,8 @@ from .models import (
     Guest, Room, Reservation, CheckIn, CheckOut, ServiceRequest,
     GuestHistory, MembershipLevel, PreAuthorization, BillingRecord,
     Recognition, RecognitionReview, MeetingRoom, MeetingReservation,
-    Notification, TodoItem
+    Notification, TodoItem,
+    Permission, Role, User, UserRole, RolePermission, AuditLog
 )
 
 T = TypeVar('T')
@@ -46,7 +47,13 @@ class DatabaseManager:
             'meeting_rooms': {},
             'meeting_reservations': {},
             'notifications': {},
-            'todo_items': {}
+            'todo_items': {},
+            'permissions': {},
+            'roles': {},
+            'users': {},
+            'user_roles': {},
+            'role_permissions': {},
+            'audit_logs': {}
         }
         
         self.model_mapping = {
@@ -65,7 +72,13 @@ class DatabaseManager:
             'meeting_rooms': MeetingRoom,
             'meeting_reservations': MeetingReservation,
             'notifications': Notification,
-            'todo_items': TodoItem
+            'todo_items': TodoItem,
+            'permissions': Permission,
+            'roles': Role,
+            'users': User,
+            'user_roles': UserRole,
+            'role_permissions': RolePermission,
+            'audit_logs': AuditLog
         }
         
         self._load_all()
